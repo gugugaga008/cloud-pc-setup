@@ -1,0 +1,193 @@
+# Run from a signed-in, elevated Windows PowerShell desktop.
+param([Parameter(Mandatory)][string]$ControllerIP, [Parameter(Mandatory)][string]$Key)
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+
+function Assert-Inputs {
+    $ip = [ipaddress]::Parse($ControllerIP)
+    $b = $ip.GetAddressBytes()
+    if ($ip.ToString() -ne $ControllerIP -or $b.Length -ne 4 -or $b[0] -ne 100 -or $b[1] -lt 64 -or $b[1] -gt 127) {
+        throw 'Expected controller Tailscale IPv4 address.'
+    }
+    if ($Key -cnotmatch '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}\z') { throw 'Expected Ed25519 public key body.' }
+}
+
+function Connect-Tailnet {
+    $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+    if (!(Test-Path $ts)) {
+        $msi = Join-Path $work 'tailscale.msi'
+        Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi' -UseBasicParsing -OutFile $msi
+        $sig = Get-AuthenticodeSignature $msi
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale Inc') { throw 'Unexpected Tailscale signature.' }
+        $proc = Start-Process msiexec.exe -ArgumentList ('/i "{0}" /qn /norestart' -f $msi) -Wait -PassThru
+        if ($proc.ExitCode -eq 3010) { throw 'MSI needs reboot. Reboot when ready and rerun.' }
+        if ($proc.ExitCode) { throw "Tailscale MSI failed: $($proc.ExitCode)" }
+    }
+    Start-Service Tailscale
+    $state = $null
+    for ($i=0; $i -lt 20; $i++) {
+        try { $raw = & $ts status --json 2>$null | Out-String }
+        catch { $raw = $null }
+        if ($raw) {
+            $state = ($raw | ConvertFrom-Json).BackendState
+            if ($state -notin 'Starting','NoState') { break }
+        }
+        Start-Sleep 1
+    }
+    if ($state -ne 'Running') {
+        Write-Host 'Copy the URL below to your MAIN computer. Sign in there; leave this terminal open.' -ForegroundColor Cyan
+        # Stream each line immediately, before tailscale up finishes.
+        & $ts up --json --timeout=15m | ForEach-Object {
+            if ($_ -match '"AuthURL"\s*:\s*"(https://[^"\s]+)"') {
+                Write-Host $Matches[1] -ForegroundColor Yellow
+            } elseif ($_ -match '"Error"|NeedsMachineAuth') { Write-Host $_ }
+        }
+        if ($LASTEXITCODE) { throw 'Login failed or expired. Rerun to resume.' }
+    }
+    $status = & $ts status --json | Out-String | ConvertFrom-Json
+    $v4 = $status.TailscaleIPs | Where-Object { $_ -like '100.*' } | Select-Object -First 1
+    if (!$v4 -or $status.BackendState -ne 'Running') { throw 'Tailscale not ready.' }
+    $peerIPs = $status.Peer.psobject.Properties | ForEach-Object { $_.Value.TailscaleIPs }
+    if ($ControllerIP -notin $peerIPs) { throw 'Controller missing. Check the tailnet, device approval and access rules, then rerun.' }
+    return $v4
+}
+
+function Get-InstallerFile($name, $hash) {
+    $url = "https://api.github.com/repos/trycua/cua/contents/libs/cua-driver/scripts/$($name)?ref=cua-driver-rs-v0.86.0"
+    $release = Invoke-RestMethod $url -UseBasicParsing
+    $path = Join-Path $work $name
+    [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($release.content))
+    if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+}
+
+function Install-Driver {
+    $exe = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
+    if (!(Test-Path $exe)) {
+        Get-InstallerFile 'install.ps1' '6106cad28c60411b47514cdb9524824f2b2b39d3e369135ca5c6997655c99151'
+        Get-InstallerFile '_install-common.psm1' '99f34a84ceab04d4b488b1db4d71536c7a7ac7e645ac2ec295b4fd85244085b6'
+        $path = Join-Path $work 'install.ps1'
+        & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path -Release 0.86.0 -NoConnect -NoTest -NoAutoStart
+        if ($LASTEXITCODE -or !(Test-Path $exe)) { throw 'Cua installation failed.' }
+    }
+    $sig = Get-AuthenticodeSignature $exe
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Cua AI') { throw 'Unexpected Cua signature.' }
+    & $exe --version
+    if (!(Get-ScheduledTask -TaskName 'cua-driver-serve' -ErrorAction SilentlyContinue)) {
+        & $exe autostart enable
+        if ($LASTEXITCODE) { throw 'Cua task registration failed.' }
+    }
+    $task = Get-ScheduledTask -TaskName 'cua-driver-serve'
+    if ($task.State -eq 'Disabled') { throw 'Existing Cua task disabled.' }
+    if ($task.State -ne 'Running') {
+        & $exe autostart kick
+        if ($LASTEXITCODE) { throw 'Cua start failed.' }
+    }
+    for ($i=0; $i -lt 12; $i++) {
+        Start-Sleep 2
+        try { $apps = & $exe call list_apps 2>$null }
+        catch { continue }
+        if (!$LASTEXITCODE -and ($apps -join '') -match '(?i)\bpid\b\D{0,10}\d+') {
+            Write-Host '[OK] Driver sees desktop applications.'
+            return
+        }
+    }
+    & $exe status
+    throw 'No desktop apps confirmed. Run cua-driver doctor in this session.'
+}
+
+function Write-SSHFile($path, $content) {
+    if (Test-Path $path) {
+        if ([IO.File]::ReadAllText($path).Trim() -cne $content.Trim()) { throw "Preserving existing file: $path" }
+    } else {
+        $stream = [IO.File]::Open($path,'CreateNew','Write','None')
+        try {
+            $data = [Text.Encoding]::ASCII.GetBytes($content + [char]10)
+            $stream.Write($data,0,$data.Length)
+        } finally { $stream.Dispose() }
+    }
+    & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
+    if ($LASTEXITCODE) { throw "Could not protect $path" }
+}
+
+function Set-CloudSSH {
+    $folder = "$env:ProgramData\ssh"
+    $config = Join-Path $folder 'sshd_config'
+    $ssh = "$env:WINDIR\System32\OpenSSH"
+    $user = $env:USERNAME.ToLowerInvariant()
+    $settings = @"
+# cloud-pc-setup v1
+Port 22
+AddressFamily inet
+PubkeyAuthentication yes
+PasswordAuthentication no
+AuthenticationMethods publickey
+AuthorizedKeysFile __PROGRAMDATA__/ssh/cloud-pc.keys
+AllowUsers $user@$ControllerIP
+Subsystem sftp sftp-server.exe
+"@
+    $svc = Get-Service sshd -ErrorAction SilentlyContinue
+    if (!$svc) {
+        $cap = Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
+        if ($cap.RestartNeeded) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
+    }
+    if (!(Test-Path "$ssh\sshd.exe")) { throw 'Windows OpenSSH Server missing.' }
+    if (!(Test-Path $folder)) { New-Item $folder -ItemType Directory | Out-Null }
+    Write-SSHFile $config $settings
+    Write-SSHFile (Join-Path $folder 'cloud-pc.keys') ('from="{0}" ssh-ed25519 {1}' -f $ControllerIP,$Key)
+    & "$ssh\ssh-keygen.exe" -A | Out-Host
+    if ($LASTEXITCODE) { throw 'Host key generation failed.' }
+    & "$ssh\sshd.exe" -t -f $config
+    if ($LASTEXITCODE) { throw 'Invalid SSH configuration.' }
+    $rule = 'Cloud-PC-Tailscale-SSH'
+    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
+    if (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) { Remove-NetFirewallRule -Name $rule }
+    New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -RemoteAddress $ControllerIP -LocalAddress $cloudIP -Profile Any | Out-Null
+    Set-Service sshd -StartupType Automatic
+    Start-Service sshd
+    if ((Get-Service sshd).Status -ne 'Running') { throw 'SSH server unavailable.' }
+    $fp = & "$ssh\ssh-keygen.exe" -lf "$folder\ssh_host_ed25519_key.pub"
+    if ($LASTEXITCODE) { throw 'Missing SSH host key.' }
+    return ($fp -split '\s+')[1]
+}
+
+Assert-Inputs
+if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or [Environment]::OSVersion.Version.Major -lt 10) {
+    throw 'Use Windows 10/11 x64 or Server with Desktop Experience and 64-bit PowerShell.'
+}
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$principal = [Security.Principal.WindowsPrincipal]::new($identity)
+if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -or (Get-Process -Id $PID).SessionId -eq 0) {
+    throw 'Run PowerShell as administrator inside the signed-in cloud desktop.'
+}
+if ($env:USERNAME -notmatch '\A[a-zA-Z0-9_.-]+\z' -or $env:USERDOMAIN -ne $env:COMPUTERNAME) {
+    throw 'Use a local Windows account with a simple username (letters, digits, . _ -).'
+}
+$existing = "$env:ProgramData\ssh\sshd_config"
+if (Test-Path $existing) {
+    if ((Get-Content $existing -TotalCount 1) -ne '# cloud-pc-setup v1') { throw 'Preserving existing SSH setup. Use a new machine or merge manually.' }
+} elseif ((Get-Service sshd -ErrorAction SilentlyContinue).Status -eq 'Running') {
+    throw 'Preserving unmanaged SSH service.'
+}
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+$work = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+New-Item $work -ItemType Directory | Out-Null
+try {
+    Write-Host '[1/3] Tailscale'
+    $cloudIP = Connect-Tailnet
+    Write-Host "[2/3] Cua Driver on $cloudIP"
+    Install-Driver
+    Write-Host "[3/3] SSH from $ControllerIP only"
+    $fingerprint = Set-CloudSSH
+    Write-Host '[OK] Local checks passed. Verify SSH and MCP from the main computer.' -ForegroundColor Green
+    [ordered]@{
+        hostname = $env:COMPUTERNAME
+        ip = $cloudIP
+        username = $env:USERNAME
+        ssh_port = 22
+        ssh_ed25519 = $fingerprint
+        cua_driver = 'desktop_visible'
+        remote_test = 'pending'
+    } | ConvertTo-Json
+} finally {
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+}
