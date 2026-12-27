@@ -1,10 +1,14 @@
 # Cloud PC Setup
 
+项目仓库 · [Gitee（码云）](https://gitee.com/WuKaiXiong8/cloud-pc-setup) · [GitCode（AtomGit）](https://atomgit.com/Wukaixiong8/cloud-pc-setup) · [GitHub](https://github.com/gugugaga008/cloud-pc-setup)
+
 在新 Windows 云桌面中安装 Tailscale、Cua Driver 与 Windows OpenSSH Server，让主力机通过私网调用已登录桌面的 Cua Driver。支持 Windows 10/11 x64 和具备图形桌面的 Windows Server。默认从官方站点和 GitHub 下载，也能从本地目录或 HTTPS 镜像安装。
 
 ## 部署
 
 在主力机运行 `tailscale ip -4`，取同一台主力机的 Ed25519 公钥第二列（`id_ed25519.pub` 中的 Base64 字段）。仅使用你自己的主力机信息。该公钥会获得目标云电脑上指定管理员账户的 SSH 登录权限。
+
+国内下载入口可从 [Gitee 脚本页](https://gitee.com/WuKaiXiong8/cloud-pc-setup/blob/main/install.ps1) 或 [AtomGit 脚本页](https://atomgit.com/Wukaixiong8/cloud-pc-setup/blob/main/install.ps1) 获取原始文件。若平台要求登录，请在主力机下载。仓库托管的是脚本，安装组件的下载源由 `-AssetSource` 指定，详见下方本地安装步骤。
 
 在云电脑图形桌面中，用本地管理员账户打开 64 位 Windows PowerShell（以管理员身份运行）。用户名支持英文、数字、点、下划线和连字符。将下面两个占位符换成自己的值。
 
