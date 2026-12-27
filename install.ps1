@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory)][string]$ControllerIP,
     [Parameter(Mandatory)][string]$Key,
     [string]$AssetSource,
-    [string]$TailscaleName
+    [string]$TailscaleName,
+    [ValidateSet('Gitee','GitHub')][string]$CuaSource = 'Gitee'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -104,6 +105,20 @@ function Connect-Tailnet {
     return [pscustomobject]@{ IP = $v4; Name = $machine }
 }
 
+function Get-GiteeBundle {
+    $bundle = Join-Path $work 'cua.zip'
+    $dir = Join-Path $work 'cua-assets'
+    $url = 'https://gitee.com/WuKaiXiong8/cloud-pc-setup/releases/download/cua-v0.86.0-win64/cua-0.86.0-win64.zip'
+    Write-Host '[Cua] Downloading Windows x64 bundle from Gitee (21.4 MiB)'
+    Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $bundle -TimeoutSec 300
+    if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ne '3970d4eadaa649452a645ae64f55bcecdf468a93f242e4462e40673ef0740380') {
+        throw 'Gitee bundle checksum mismatch. Check network access to Gitee Releases.'
+    }
+    Expand-Archive -LiteralPath $bundle -DestinationPath $dir
+    Write-Host '[OK] Gitee bundle verified.'
+    return $dir
+}
+
 function Get-InstallerFile($name, $hash) {
     if ($AssetSource) { Copy-Asset $name $hash; return }
     $url = "https://api.github.com/repos/trycua/cua/contents/libs/cua-driver/scripts/$($name)?ref=cua-driver-rs-v0.86.0"
@@ -120,6 +135,7 @@ function Use-LocalRelease {
     # Adapt only the pinned installer's transport. Keep its own checksum and signature checks.
     $path = Join-Path $work 'install.ps1'
     $source = [IO.File]::ReadAllText($path)
+    $source = $source.Replace('Write-Step "downloading $url"', 'Write-Step "Reading local archive $zipName"')
     $source = $source.Replace('Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing', 'Copy-Item -LiteralPath (Join-Path $PSScriptRoot $zipName) -Destination $zipPath')
     $source = $source.Replace('Invoke-WebRequest -Uri $url -OutFile $destPath -UseBasicParsing', 'Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destPath')
     $source = $source.Replace('if (-not $SkipHints) { try {', '$SkipHints = $true; if (-not $SkipHints) { try {')
@@ -129,6 +145,9 @@ function Use-LocalRelease {
 function Install-Driver {
     $exe = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
     if (!(Test-Path $exe)) {
+        if (!$AssetSource -and $CuaSource -eq 'Gitee') {
+            $AssetSource = Get-GiteeBundle
+        }
         Get-InstallerFile 'install.ps1' '6106cad28c60411b47514cdb9524824f2b2b39d3e369135ca5c6997655c99151'
         Get-InstallerFile '_install-common.psm1' '99f34a84ceab04d4b488b1db4d71536c7a7ac7e645ac2ec295b4fd85244085b6'
         if ($AssetSource) { Use-LocalRelease }
