@@ -54,8 +54,9 @@ function Connect-Tailnet {
         $proc = Start-Process msiexec.exe -ArgumentList ('/i "{0}" /qn /norestart' -f $msi) -Wait -PassThru
         if ($proc.ExitCode -eq 3010) { throw 'MSI needs reboot. Reboot when ready and rerun.' }
         if ($proc.ExitCode) { throw "Tailscale MSI failed: $($proc.ExitCode)" }
-    }
-    Start-Service Tailscale
+    } else { Write-Host '[SKIP] Tailscale already installed.' }
+    $service = Get-Service Tailscale
+    if ($service.Status -ne 'Running') { Start-Service Tailscale }
     $state = $null
     for ($i=0; $i -lt 20; $i++) {
         try { $raw = & $ts status --json 2>$null | Out-String }
@@ -68,7 +69,7 @@ function Connect-Tailnet {
         Start-Sleep 1
     }
     $requested = $TailscaleName
-    if ($promptForName) { $requested = Read-MachineName $initial.Self.HostName }
+    if ($promptForName -and $state -eq 'NeedsLogin') { $requested = Read-MachineName $initial.Self.HostName }
     if ($state -ne 'Running') {
         $upArgs = @('up','--json','--timeout=15m')
         if ($requested -and $state -eq 'NeedsLogin') { $upArgs += "--hostname=$requested" }
@@ -80,7 +81,7 @@ function Connect-Tailnet {
             } elseif ($_ -match '"Error"|NeedsMachineAuth') { Write-Host $_ }
         }
         if ($LASTEXITCODE) { throw 'Login failed or expired. Rerun to resume.' }
-    }
+    } else { Write-Host '[SKIP] Tailscale connected. Reusing current login.' }
     $status = & $ts status --json | Out-String | ConvertFrom-Json
     $v4 = $status.TailscaleIPs | Where-Object { $_ -like '100.*' } | Select-Object -First 1
     if (!$v4 -or $status.BackendState -ne 'Running') { throw 'Tailscale not ready.' }
@@ -154,10 +155,11 @@ function Install-Driver {
         $path = Join-Path $work 'install.ps1'
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path -Release 0.86.0 -NoConnect -NoTest -NoAutoStart
         if ($LASTEXITCODE -or !(Test-Path $exe)) { throw 'Cua installation failed.' }
-    }
+    } else { Write-Host '[SKIP] Cua Driver already installed.' }
     $sig = Get-AuthenticodeSignature $exe
     if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Cua AI') { throw 'Unexpected Cua signature.' }
     & $exe --version
+    if ($LASTEXITCODE) { throw 'Installed Cua Driver failed its version check.' }
     if (!(Get-ScheduledTask -TaskName 'cua-driver-serve' -ErrorAction SilentlyContinue)) {
         & $exe autostart enable
         if ($LASTEXITCODE) { throw 'Cua task registration failed.' }
@@ -167,9 +169,9 @@ function Install-Driver {
     if ($task.State -ne 'Running') {
         & $exe autostart kick
         if ($LASTEXITCODE) { throw 'Cua start failed.' }
-    }
+    } else { Write-Host '[SKIP] Cua Driver task running. Checking desktop access.' }
     for ($i=0; $i -lt 12; $i++) {
-        Start-Sleep 2
+        if ($i -gt 0) { Start-Sleep 2 }
         try { $apps = & $exe call list_apps 2>$null }
         catch { continue }
         if (!$LASTEXITCODE -and ($apps -join '') -match '(?i)\bpid\b\D{0,10}\d+') {
@@ -183,7 +185,22 @@ function Install-Driver {
 
 function Write-SSHFile($path, $content) {
     if (Test-Path $path) {
-        if ([IO.File]::ReadAllText($path).Trim() -cne $content.Trim()) { throw "Preserving existing file: $path" }
+        $existingText = [IO.File]::ReadAllText($path).Replace([string][char]13, '').Trim()
+        if ($existingText -cne $content.Replace([string][char]13, '').Trim()) { throw "Preserving existing file: $path" }
+        $acl = Get-Acl -LiteralPath $path
+        $entries = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+        $trusted = @('S-1-5-18','S-1-5-32-544')
+        $full = @($entries | Where-Object {
+            $_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl'
+        } | ForEach-Object { $_.IdentityReference.Value })
+        if ($acl.AreAccessRulesProtected -and $entries.Count -eq 2 -and
+            $trusted[0] -in $full -and $trusted[1] -in $full) {
+            Write-Host "[SKIP] Content and permissions match: $path"
+            return
+        }
+        if ($entries | Where-Object { !$_.IsInherited -and ($_.IdentityReference.Value -notin $trusted -or $_.AccessControlType -ne 'Allow') }) {
+            throw "Preserving custom SSH permissions: $path"
+        }
     } else {
         $stream = [IO.File]::Open($path,'CreateNew','Write','None')
         try {
@@ -193,6 +210,34 @@ function Write-SSHFile($path, $content) {
     }
     & icacls.exe $path /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' | Out-Null
     if ($LASTEXITCODE) { throw "Could not protect $path" }
+}
+
+function Set-SSHFirewall {
+    $default = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
+    if ($default -and $default.Enabled -eq 'True') {
+        $default | Disable-NetFirewallRule | Out-Null
+    }
+    $rule = 'Cloud-PC-Tailscale-SSH'
+    $current = Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue
+    $desired = @{
+        Name = $rule; Enabled = 'True'; Direction = 'Inbound'; Action = 'Allow'
+        Protocol = 'TCP'; LocalPort = 22; RemotePort = 'Any'; Profile = 'Any'
+        RemoteAddress = $ControllerIP; LocalAddress = $cloudIP
+    }
+    if (!$current) {
+        New-NetFirewallRule @desired -DisplayName $rule | Out-Null
+        return
+    }
+    $addr = $current | Get-NetFirewallAddressFilter
+    $port = $current | Get-NetFirewallPortFilter
+    if ($current.Enabled -eq 'True' -and $current.Direction -eq 'Inbound' -and
+        $current.Action -eq 'Allow' -and $current.Profile -eq 'Any' -and
+        ($addr.RemoteAddress -join ',') -eq $ControllerIP -and ($addr.LocalAddress -join ',') -eq $cloudIP -and
+        $port.Protocol -in 'TCP','6' -and ($port.LocalPort -join ',') -eq '22' -and ($port.RemotePort -join ',') -eq 'Any') {
+        Write-Host '[SKIP] SSH firewall rule matches.'
+        return
+    }
+    Set-NetFirewallRule @desired | Out-Null
 }
 
 function Set-CloudSSH {
@@ -215,21 +260,22 @@ Subsystem sftp sftp-server.exe
     if (!$svc) {
         $cap = Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
         if ($cap.RestartNeeded) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
-    }
+        $svc = Get-Service sshd
+    } else { Write-Host '[SKIP] OpenSSH Server already installed.' }
     if (!(Test-Path "$ssh\sshd.exe")) { throw 'Windows OpenSSH Server missing.' }
     if (!(Test-Path $folder)) { New-Item $folder -ItemType Directory | Out-Null }
     Write-SSHFile $config $settings
     Write-SSHFile (Join-Path $folder 'cloud-pc.keys') ('from="{0}" ssh-ed25519 {1}' -f $ControllerIP,$Key)
-    & "$ssh\ssh-keygen.exe" -A | Out-Host
-    if ($LASTEXITCODE) { throw 'Host key generation failed.' }
+    if (!(Test-Path "$folder\ssh_host_ed25519_key")) {
+        & "$ssh\ssh-keygen.exe" -A | Out-Host
+        if ($LASTEXITCODE) { throw 'Host key generation failed.' }
+    } else { Write-Host '[SKIP] Reusing SSH host key.' }
     & "$ssh\sshd.exe" -t -f $config
     if ($LASTEXITCODE) { throw 'Invalid SSH configuration.' }
-    $rule = 'Cloud-PC-Tailscale-SSH'
-    Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue | Disable-NetFirewallRule | Out-Null
-    if (Get-NetFirewallRule -Name $rule -ErrorAction SilentlyContinue) { Remove-NetFirewallRule -Name $rule }
-    New-NetFirewallRule -Name $rule -DisplayName $rule -Direction Inbound -Action Allow -Protocol TCP -LocalPort 22 -RemoteAddress $ControllerIP -LocalAddress $cloudIP -Profile Any | Out-Null
-    Set-Service sshd -StartupType Automatic
-    Start-Service sshd
+    Set-SSHFirewall
+    if ($svc.StartType -ne 'Automatic') { Set-Service sshd -StartupType Automatic }
+    if ($svc.Status -ne 'Running') { Start-Service sshd }
+    else { Write-Host '[SKIP] SSH service running.' }
     if ((Get-Service sshd).Status -ne 'Running') { throw 'SSH server unavailable.' }
     $fp = & "$ssh\ssh-keygen.exe" -lf "$folder\ssh_host_ed25519_key.pub"
     if ($LASTEXITCODE) { throw 'Missing SSH host key.' }
