@@ -75,9 +75,12 @@ Windows 组件查询、安装和 MSI 等待时每秒刷新进度，每 10 秒输
 核对 SSH 首次连接显示的 Ed25519 指纹与云端输出一致。将 USER 和 IP 换成输出的用户名和云端 Tailscale 地址。
 
 ```sh
+ssh -T USER@IP cua-driver --version
 ssh -T USER@IP cua-driver status
 ssh -T USER@IP cua-driver call list_apps
 ```
+
+Windows OpenSSH 有时只加载系统 PATH。脚本会将已验证的 Cua 命令行程序复制到 `%ProgramFiles%\CloudPCSetup\bin` 并将该目录追加到系统 PATH。旧机器或手动升级驱动后，重跑安装命令同步副本，再新建 SSH 连接验证。
 
 MCP 客户端本地命令示例。Windows 的 SSH 会话必须通过命名管道连接桌面进程。使用同一账户，并保持云电脑用户登录。断开远程桌面后应再验证一次，云厂商的锁屏或自动注销策略会影响操作。
 

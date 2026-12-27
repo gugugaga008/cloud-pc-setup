@@ -260,6 +260,55 @@ function Install-Driver {
     throw 'No desktop apps confirmed. Run cua-driver doctor in this session.'
 }
 
+function Install-SSHDriverCLI {
+    # Windows OpenSSH can omit the user PATH. Only expose a protected copy to other accounts.
+    $source = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
+    $bin = "$env:ProgramFiles\CloudPCSetup\bin"
+    $target = Join-Path $bin 'cua-driver.exe'
+    foreach ($folder in @("$env:ProgramFiles\CloudPCSetup", $bin)) {
+        if (!(Test-Path -LiteralPath $folder)) { New-Item -ItemType Directory -Path $folder | Out-Null }
+        if ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Unexpected directory link: $folder"
+        }
+        $acl = Get-Acl -LiteralPath $folder
+        foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -ne 'Allow' -or ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+            if (($rule.FileSystemRights -band 0x000D0156) -and $rule.IdentityReference.Value -notin @(
+                'S-1-5-18','S-1-5-32-544','S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')) {
+                throw "Unsafe write access to $folder"
+            }
+        }
+    }
+    $hash = (Get-FileHash -LiteralPath $source).Hash
+    if (!(Test-Path -LiteralPath $target) -or (Get-FileHash -LiteralPath $target).Hash -ne $hash) {
+        $temp = Join-Path $bin ("cua-" + [guid]::NewGuid() + '.exe')
+        try {
+            [IO.File]::Copy($source, $temp)
+            $sig = Get-AuthenticodeSignature -LiteralPath $temp
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Cua AI' -or (Get-FileHash -LiteralPath $temp).Hash -ne $hash) {
+                throw 'SSH CLI signature or hash mismatch.'
+            }
+            if (Test-Path -LiteralPath $target) {
+                [IO.File]::Replace($temp, $target, "$temp.bak")
+                Remove-Item -LiteralPath "$temp.bak"
+            }
+            else { [IO.File]::Move($temp, $target) }
+        } finally { Remove-Item -LiteralPath $temp -ErrorAction SilentlyContinue }
+    } else { Write-Host '[SKIP] SSH CLI matches desktop driver.' }
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    try {
+        $raw = $key.GetValue('Path', $null, 'DoNotExpandEnvironmentNames')
+        if (!$raw) { throw 'Machine PATH is unavailable.' }
+        $entries = [Environment]::ExpandEnvironmentVariables($raw).Split(';') | ForEach-Object { $_.Trim().Trim('"').TrimEnd('\') }
+        if ($bin -notin $entries) {
+            $updated = $raw.TrimEnd(';') + ';' + $bin
+            if ($updated.Length -ge 32767) { throw 'Machine PATH is too long.' }
+            $key.SetValue('Path', $updated, $key.GetValueKind('Path'))
+            Write-Host '[SSH] Added protected Cua CLI directory to machine PATH.'
+        } else { Write-Host '[SKIP] SSH CLI directory already on machine PATH.' }
+    } finally { $key.Dispose() }
+}
+
 function Write-SSHFile($path, $content) {
     if (Test-Path $path) {
         $existingText = [IO.File]::ReadAllText($path).Replace([string][char]13, '').Trim()
@@ -503,6 +552,7 @@ try {
     Install-Driver
     $stage = 'SSH'
     Write-Host "[3/3] SSH from $ControllerIP only"
+    Install-SSHDriverCLI
     $fingerprint = Set-CloudSSH
     Write-Host '[OK] Local checks passed. Verify SSH and MCP from the main computer.' -ForegroundColor Green
     [ordered]@{
