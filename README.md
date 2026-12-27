@@ -16,7 +16,9 @@
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/gugugaga008/cloud-pc-setup/main/install.ps1))) '<主力机 Tailscale IPv4>' '<主力机 Ed25519 公钥第二列>'
 ```
 
-首次连接时，把黄色登录链接复制到主力机浏览器，加入同一个 tailnet。终端等待 15 分钟，登录成功后自动继续。已连接时跳过登录。主力机应在云电脑的 Tailscale 对等设备中可见。若需要设备审批，请在控制台完成。终端会输出当前云电脑的信息和 SSH 主机指纹。
+终端出现 Tailscale machine name 时输入设备名，例如 win-01。支持 1 至 63 个英文字母、数字和中划线，首尾为字母或数字，自动转换为小写。直接回车沿用已有名称或系统默认值。重跑时可以改名，Windows 计算机名保持原值。批量部署时在命令末尾加 `-TailscaleName win-01` 跳过提问，传入空字符串可直接沿用原名。
+
+首次连接时，把黄色登录链接复制到主力机浏览器，加入同一个 tailnet。终端等待 15 分钟，登录成功后自动继续。已连接时跳过登录。主力机应在云电脑的 Tailscale 对等设备中可见。若需要设备审批，请在控制台完成。最终 JSON 中的 `tailscale_name` 优先显示当前 MagicDNS 的设备名。重名或控制台手动覆盖时，实际名称可能与输入不同。
 
 ## 云电脑无法下载 GitHub 文件时
 

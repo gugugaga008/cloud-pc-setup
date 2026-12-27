@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$ControllerIP,
     [Parameter(Mandatory)][string]$Key,
-    [string]$AssetSource
+    [string]$AssetSource,
+    [string]$TailscaleName
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -24,6 +25,17 @@ function Copy-Asset($name, $hash) {
         Copy-Item -LiteralPath (Join-Path $AssetSource $name) -Destination $dest
     }
     if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+}
+
+function Read-MachineName {
+    param([string]$Current)
+    if (!$Current) { $Current = $env:COMPUTERNAME }
+    do {
+        $answer = [string](Read-Host "Tailscale machine name (e.g. win-01; Enter keeps $Current)")
+        $answer = $answer.Trim().ToLowerInvariant()
+        if (!$answer -or $answer -cmatch $namePattern) { return $answer }
+        Write-Warning 'Use 1-63 letters (a-z), digits or hyphens. Start and end with a letter or digit.'
+    } while ($true)
 }
 
 function Connect-Tailnet {
@@ -48,15 +60,20 @@ function Connect-Tailnet {
         try { $raw = & $ts status --json 2>$null | Out-String }
         catch { $raw = $null }
         if ($raw) {
-            $state = ($raw | ConvertFrom-Json).BackendState
+            $initial = $raw | ConvertFrom-Json
+            $state = $initial.BackendState
             if ($state -notin 'Starting','NoState') { break }
         }
         Start-Sleep 1
     }
+    $requested = $TailscaleName
+    if ($promptForName) { $requested = Read-MachineName $initial.Self.HostName }
     if ($state -ne 'Running') {
+        $upArgs = @('up','--json','--timeout=15m')
+        if ($requested -and $state -eq 'NeedsLogin') { $upArgs += "--hostname=$requested" }
         Write-Host 'Copy the URL below to your MAIN computer. Sign in there; leave this terminal open.' -ForegroundColor Cyan
         # Stream each line immediately, before tailscale up finishes.
-        & $ts up --json --timeout=15m | ForEach-Object {
+        & $ts @upArgs | ForEach-Object {
             if ($_ -match '"AuthURL"\s*:\s*"(https://[^"\s]+)"') {
                 Write-Host $Matches[1] -ForegroundColor Yellow
             } elseif ($_ -match '"Error"|NeedsMachineAuth') { Write-Host $_ }
@@ -68,7 +85,23 @@ function Connect-Tailnet {
     if (!$v4 -or $status.BackendState -ne 'Running') { throw 'Tailscale not ready.' }
     $peerIPs = $status.Peer.psobject.Properties | ForEach-Object { $_.Value.TailscaleIPs }
     if ($ControllerIP -notin $peerIPs) { throw 'Controller missing. Check the tailnet, device approval and access rules, then rerun.' }
-    return $v4
+    if ($requested -and $status.Self.HostName -ne $requested) {
+        & $ts set "--hostname=$requested" | Out-Host
+        if ($LASTEXITCODE) { throw 'Tailscale name update failed.' }
+        for ($i=0; $i -lt 6; $i++) {
+            Start-Sleep 1
+            $status = & $ts status --json | Out-String | ConvertFrom-Json
+            if ($status.Self.HostName -eq $requested) { break }
+        }
+    }
+    $reported = $status.Self.HostName
+    $machine = ($status.Self.DNSName -split '\.')[0]
+    if (!$machine) { $machine = $reported }
+    if ($requested -and $machine -ne $requested) {
+        Write-Warning "Requested $requested; Tailscale currently reports $machine. Check Machines for name conflicts or overrides."
+    }
+    Write-Host "Tailscale machine: $machine"
+    return [pscustomobject]@{ IP = $v4; Name = $machine }
 }
 
 function Get-InstallerFile($name, $hash) {
@@ -184,6 +217,10 @@ Subsystem sftp sftp-server.exe
     return ($fp -split '\s+')[1]
 }
 
+$promptForName = !$PSBoundParameters.ContainsKey('TailscaleName')
+$namePattern = '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z'
+$TailscaleName = ([string]$TailscaleName).Trim().ToLowerInvariant()
+if ($TailscaleName -and $TailscaleName -cnotmatch $namePattern) { throw 'Invalid -TailscaleName. Example: win-01' }
 Assert-Inputs
 if ($env:OS -ne 'Windows_NT' -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64' -or [Environment]::OSVersion.Version.Major -lt 10) {
     throw 'Use Windows 10/11 x64 or Server with Desktop Experience and 64-bit PowerShell.'
@@ -207,7 +244,8 @@ $work = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item $work -ItemType Directory | Out-Null
 try {
     Write-Host '[1/3] Tailscale'
-    $cloudIP = Connect-Tailnet
+    $tailnet = Connect-Tailnet
+    $cloudIP = $tailnet.IP
     Write-Host "[2/3] Cua Driver on $cloudIP"
     Install-Driver
     Write-Host "[3/3] SSH from $ControllerIP only"
@@ -215,6 +253,7 @@ try {
     Write-Host '[OK] Local checks passed. Verify SSH and MCP from the main computer.' -ForegroundColor Green
     [ordered]@{
         hostname = $env:COMPUTERNAME
+        tailscale_name = $tailnet.Name
         ip = $cloudIP
         username = $env:USERNAME
         ssh_port = 22
