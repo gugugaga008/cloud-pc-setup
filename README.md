@@ -34,7 +34,27 @@ assets 目录需要以下原始文件，保持原名和文件字节。脚本逐�
 - Cua 官方安装器 [install.ps1](https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/libs/cua-driver/scripts/install.ps1) 和 [_install-common.psm1](https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/libs/cua-driver/scripts/_install-common.psm1)
 - [Cua 0.86.0 发行文件](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) 中的 `cua-driver-rs-0.86.0-windows-x86_64-cli.zip`、同名的 `.zip.sigstore.json` 与 `SHA256SUMS`
 
-本地安装仍需要云电脑连通 Tailscale 控制服务。缺少 OpenSSH Server 时，Windows 还需要能获取可选功能。个人连接参数保存在部署方手里，公开镜像只同步通用文件。
+- 使用独立 SSH 回退时还需要 [OpenSSH-Win64-v10.4.0.0.msi](https://github.com/PowerShell/Win32-OpenSSH/releases/tag/10.4.0.0p1-Preview)。
+
+本地安装仍需连通 Tailscale 控制服务。安装素材目录与控制服务可以分别排查。
+
+## SSH 安装策略
+
+优先复用已有服务。新安装可在命令末尾指定以下策略。
+
+| 参数 | 行为 |
+| --- | --- |
+| `-SSHSource Auto`（默认） | 首选 Windows 可选功能。识别到更新源不可达（如 0x80240438）等下载错误，且组件仍然缺失时，提示是否采用独立预览版。输入 y 确认，回车停止。 |
+| `-SSHSource Windows` | 仅使用系统组件，适用于要求正式版的环境。 |
+| `-SSHSource Preview` | 明确选择微软 Win32-OpenSSH 10.4.0.0 Preview，直接安装服务端。微软将此版本标为非生产就绪。 |
+
+在线获取独立 MSI 时先尝试 Gitee，再尝试微软 GitHub 发布页。校验 SHA256 和微软签名，仅安装 Server。脚本会在 MSI 启动服务前写入公钥认证限制，随后检查防火墙和端口 22 的实际监听进程。系统权限不足、端口占用、签名错误、待重启等情况会提示处理。
+
+## 下载与故障验证
+
+脚本管理的安装包下载每个地址最多尝试 3 次，单次超时 180 秒。已校验文件缓存在 `%LOCALAPPDATA%\CloudPCSetup\Cache`。缓存再次使用前会重新校验。Cua 国内附件无法下载时自动尝试 GitHub。指定本地或自建镜像时只使用指定目录。
+
+在仓库根目录运行 `powershell -NoProfile -File tests/recovery.ps1` 模拟下载失败、缺失组件、重启状态和签名异常。该测试使用模拟服务，不会安装组件。
 
 ## 行为与恢复
 

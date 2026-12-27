@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Key,
     [string]$AssetSource,
     [string]$TailscaleName,
-    [ValidateSet('Gitee','GitHub')][string]$CuaSource = 'Gitee'
+    [ValidateSet('Gitee','GitHub')][string]$CuaSource = 'Gitee',
+    [ValidateSet('Auto','Windows','Preview')][string]$SSHSource = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -18,10 +19,48 @@ function Assert-Inputs {
     if ($Key -cnotmatch '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}\z') { throw 'Expected Ed25519 public key body.' }
 }
 
+function Save-VerifiedAsset([string[]]$Urls, $hash, $dest) {
+    $cache = Join-Path $env:LOCALAPPDATA 'CloudPCSetup\Cache'
+    $null = New-Item -ItemType Directory -Path $cache -Force
+    $cached = Join-Path $cache $hash
+    if (Test-Path -LiteralPath $cached) {
+        if ((Get-FileHash -LiteralPath $cached -Algorithm SHA256).Hash -eq $hash) {
+            Copy-Item -LiteralPath $cached -Destination $dest
+            Write-Host "[CACHE] $(Split-Path $dest -Leaf)"
+            return
+        }
+        Write-Warning 'Discarding damaged cache entry.'
+        Remove-Item -LiteralPath $cached -Force
+    }
+    $lastError = ''
+    foreach ($url in $Urls) {
+        $server = ([uri]$url).Host
+        for ($attempt=1; $attempt -le 3; $attempt++) {
+            try {
+                Write-Host "[GET] $server ($attempt/3)"
+                Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $dest -TimeoutSec 180 -ErrorAction Stop
+            } catch {
+                $lastError = $_.Exception.Message
+                Write-Warning "Download failed on $server. $lastError"
+                if ($_.Exception.Response.StatusCode -in 401,403,404,410) { break }
+                if ($attempt -lt 3) { Start-Sleep -Seconds (2 * $attempt) }
+                continue
+            }
+            if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $hash) {
+                throw "Checksum mismatch on $server. Aborting before execution."
+            }
+            try { Copy-Item -LiteralPath $dest -Destination $cached -ErrorAction Stop }
+            catch { Write-Warning 'Cache unavailable; using verified working copy.' }
+            return
+        }
+    }
+    throw [System.Net.WebException]::new("Download sources unavailable. Check connectivity or use -AssetSource. $lastError")
+}
+
 function Copy-Asset($name, $hash) {
     $dest = Join-Path $work $name
     if ($AssetSource -match '^https://') {
-        Invoke-WebRequest ($AssetSource.TrimEnd('/') + '/' + $name) -UseBasicParsing -OutFile $dest
+        Save-VerifiedAsset ($AssetSource.TrimEnd('/') + '/' + $name) $hash $dest
     } else {
         Copy-Item -LiteralPath (Join-Path $AssetSource $name) -Destination $dest
     }
@@ -47,7 +86,7 @@ function Connect-Tailnet {
         if ($AssetSource) {
             Copy-Asset $name '9b7bef47bc3b6eb717118fc591413321eb0737c59b801c5347ec71dd25cab38b'
         } else {
-            Invoke-WebRequest "https://pkgs.tailscale.com/stable/$name" -UseBasicParsing -OutFile $msi
+            Save-VerifiedAsset "https://pkgs.tailscale.com/stable/$name" '9b7bef47bc3b6eb717118fc591413321eb0737c59b801c5347ec71dd25cab38b' $msi
         }
         $sig = Get-AuthenticodeSignature $msi
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale Inc') { throw 'Unexpected Tailscale signature.' }
@@ -111,10 +150,7 @@ function Get-GiteeBundle {
     $dir = Join-Path $work 'cua-assets'
     $url = 'https://gitee.com/WuKaiXiong8/cloud-pc-setup/releases/download/cua-v0.86.0-win64/cua-0.86.0-win64.zip'
     Write-Host '[Cua] Downloading Windows x64 bundle from Gitee (21.4 MiB)'
-    Invoke-WebRequest -Uri $url -UseBasicParsing -OutFile $bundle -TimeoutSec 300
-    if ((Get-FileHash -LiteralPath $bundle -Algorithm SHA256).Hash -ne '3970d4eadaa649452a645ae64f55bcecdf468a93f242e4462e40673ef0740380') {
-        throw 'Gitee bundle checksum mismatch. Check network access to Gitee Releases.'
-    }
+    Save-VerifiedAsset $url '3970d4eadaa649452a645ae64f55bcecdf468a93f242e4462e40673ef0740380' $bundle
     Expand-Archive -LiteralPath $bundle -DestinationPath $dir
     Write-Host '[OK] Gitee bundle verified.'
     return $dir
@@ -122,10 +158,14 @@ function Get-GiteeBundle {
 
 function Get-InstallerFile($name, $hash) {
     if ($AssetSource) { Copy-Asset $name $hash; return }
-    $url = "https://api.github.com/repos/trycua/cua/contents/libs/cua-driver/scripts/$($name)?ref=cua-driver-rs-v0.86.0"
-    $release = Invoke-RestMethod $url -UseBasicParsing
     $path = Join-Path $work $name
-    [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($release.content))
+    $url = "https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/libs/cua-driver/scripts/$name"
+    try { Save-VerifiedAsset $url $hash $path }
+    catch [System.Net.WebException] {
+        $api = "https://api.github.com/repos/trycua/cua/contents/libs/cua-driver/scripts/$($name)?ref=cua-driver-rs-v0.86.0"
+        $release = Invoke-RestMethod $api -UseBasicParsing -TimeoutSec 45
+        [IO.File]::WriteAllBytes($path, [Convert]::FromBase64String($release.content))
+    }
     if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
 }
 
@@ -147,7 +187,8 @@ function Install-Driver {
     $exe = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
     if (!(Test-Path $exe)) {
         if (!$AssetSource -and $CuaSource -eq 'Gitee') {
-            $AssetSource = Get-GiteeBundle
+            try { $AssetSource = Get-GiteeBundle }
+            catch [System.Net.WebException] { Write-Warning 'Gitee unavailable. Trying upstream GitHub.' }
         }
         Get-InstallerFile 'install.ps1' '6106cad28c60411b47514cdb9524824f2b2b39d3e369135ca5c6997655c99151'
         Get-InstallerFile '_install-common.psm1' '99f34a84ceab04d4b488b1db4d71536c7a7ac7e645ac2ec295b4fd85244085b6'
@@ -213,6 +254,10 @@ function Write-SSHFile($path, $content) {
 }
 
 function Set-SSHFirewall {
+    $preview = Get-NetFirewallRule -DisplayName 'OpenSSH SSH Server Preview (sshd)' -ErrorAction SilentlyContinue
+    foreach ($entry in $preview) {
+        if ($entry.Enabled -eq 'True') { $entry | Disable-NetFirewallRule | Out-Null }
+    }
     $default = Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue
     if ($default -and $default.Enabled -eq 'True') {
         $default | Disable-NetFirewallRule | Out-Null
@@ -240,10 +285,70 @@ function Set-SSHFirewall {
     Set-NetFirewallRule @desired | Out-Null
 }
 
+function Select-SSHInstaller {
+    if (Get-Service sshd -ErrorAction SilentlyContinue) {
+        Write-Host '[SKIP] OpenSSH Server already installed.'
+        return 'Existing'
+    }
+    if (Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue) {
+        throw 'Port 22 already has a listener. Review the existing service before installing OpenSSH.'
+    }
+    if ($SSHSource -eq 'Preview') { return 'Preview' }
+    $feature = 'OpenSSH.Server~~~~0.0.1.0'
+    try {
+        $cap = Add-WindowsCapability -Online -Name $feature -ErrorAction Stop
+    } catch {
+        $detail = $_.Exception.Message + ' ' + $_.Exception.HResult.ToString('X8')
+        if ($SSHSource -eq 'Windows' -or $detail -notmatch '(?i)80240438|802440(1c|2c|22)|800f0954|800f081f|800f0906|80072(ee2|ee7|efd|efe)') { throw }
+        if (Get-Service sshd -ErrorAction SilentlyContinue) { return 'Existing' }
+        $current = Get-WindowsCapability -Online -Name $feature -ErrorAction Stop
+        if ($current.State -ne 'NotPresent') { throw "OpenSSH state: $($current.State). Check pending Windows servicing before retrying." }
+        Write-Warning "Windows optional feature download failed: $detail"
+        $answer = Read-Host 'Use Microsoft Win32-OpenSSH 10.4 Preview (not production-ready) instead? [y/N]'
+        if ($answer -notin 'y','yes') { throw 'Preview declined. Check Windows Update connectivity and run again.' }
+        return 'Preview'
+    }
+    if ($cap.RestartNeeded) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
+    return 'Windows'
+}
+
+function Install-SSHPreview {
+    $name = 'OpenSSH-Win64-v10.4.0.0.msi'
+    $hash = '788d8643464a01eb63640a2fd746f9ed23d106b5a901a35f88dc8cd40e446ac9'
+    $msi = Join-Path $work $name
+    if ($AssetSource) { Copy-Asset $name $hash }
+    else {
+        $urls = @(
+            "https://gitee.com/WuKaiXiong8/cloud-pc-setup/releases/download/openssh-v10.4.0.0-preview/$name",
+            "https://github.com/PowerShell/Win32-OpenSSH/releases/download/10.4.0.0p1-Preview/$name"
+        )
+        Save-VerifiedAsset $urls $hash $msi
+    }
+    $sig = Get-AuthenticodeSignature -LiteralPath $msi
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+        throw 'Invalid Microsoft OpenSSH installer signature.'
+    }
+    Write-Host '[SSH] Installing Microsoft Win32-OpenSSH Preview (server only).'
+    $options = '/i "{0}" ADDLOCAL=Server /qn /norestart' -f $msi
+    $proc = Start-Process msiexec.exe -ArgumentList $options -Wait -PassThru
+    if ($proc.ExitCode -eq 3010) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
+    if ($proc.ExitCode) { throw "OpenSSH MSI failed: $($proc.ExitCode). Check Event Viewer > Application > MsiInstaller." }
+}
+
+function Get-SSHDirectory {
+    $service = Get-CimInstance Win32_Service -Filter "Name='sshd'" -ErrorAction Stop
+    $binary = [Environment]::ExpandEnvironmentVariables($service.PathName).Trim().Trim('"')
+    foreach ($dir in @("$env:WINDIR\System32\OpenSSH", "$env:ProgramFiles\OpenSSH")) {
+        if ($binary -eq "$dir\sshd.exe" -and (Test-Path "$dir\sshd.exe") -and (Test-Path "$dir\ssh-keygen.exe")) {
+            return $dir
+        }
+    }
+    throw 'Unrecognized or incomplete sshd installation. Check sc.exe qc sshd and the OpenSSH installation directory.'
+}
+
 function Set-CloudSSH {
     $folder = "$env:ProgramData\ssh"
     $config = Join-Path $folder 'sshd_config'
-    $ssh = "$env:WINDIR\System32\OpenSSH"
     $user = $env:USERNAME.ToLowerInvariant()
     $settings = @"
 # cloud-pc-setup v1
@@ -256,27 +361,39 @@ AuthorizedKeysFile __PROGRAMDATA__/ssh/cloud-pc.keys
 AllowUsers $user@$ControllerIP
 Subsystem sftp sftp-server.exe
 "@
-    $svc = Get-Service sshd -ErrorAction SilentlyContinue
-    if (!$svc) {
-        $cap = Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0'
-        if ($cap.RestartNeeded) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
-        $svc = Get-Service sshd
-    } else { Write-Host '[SKIP] OpenSSH Server already installed.' }
-    if (!(Test-Path "$ssh\sshd.exe")) { throw 'Windows OpenSSH Server missing.' }
+    $installer = Select-SSHInstaller
+    if ($installer -eq 'Existing') { $null = Get-SSHDirectory }
+    # The MSI starts sshd during installation. Restrict authentication first.
     if (!(Test-Path $folder)) { New-Item $folder -ItemType Directory | Out-Null }
     Write-SSHFile $config $settings
     Write-SSHFile (Join-Path $folder 'cloud-pc.keys') ('from="{0}" ssh-ed25519 {1}' -f $ControllerIP,$Key)
+    if ($installer -eq 'Preview') {
+        try { Install-SSHPreview }
+        finally {
+            if (Get-Service sshd -ErrorAction SilentlyContinue) { Set-SSHFirewall }
+        }
+    }
+    $ssh = Get-SSHDirectory
+    $svc = Get-Service sshd
     if (!(Test-Path "$folder\ssh_host_ed25519_key")) {
         & "$ssh\ssh-keygen.exe" -A | Out-Host
         if ($LASTEXITCODE) { throw 'Host key generation failed.' }
     } else { Write-Host '[SKIP] Reusing SSH host key.' }
     & "$ssh\sshd.exe" -t -f $config
     if ($LASTEXITCODE) { throw 'Invalid SSH configuration.' }
-    Set-SSHFirewall
+    if ($installer -ne 'Preview') { Set-SSHFirewall }
     if ($svc.StartType -ne 'Automatic') { Set-Service sshd -StartupType Automatic }
     if ($svc.Status -ne 'Running') { Start-Service sshd }
     else { Write-Host '[SKIP] SSH service running.' }
     if ((Get-Service sshd).Status -ne 'Running') { throw 'SSH server unavailable.' }
+    for ($i=0; $i -lt 10; $i++) {
+        $daemon = Get-CimInstance Win32_Service -Filter "Name='sshd'"
+        $listener = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.OwningProcess -eq $daemon.ProcessId -and $_.LocalAddress -in '0.0.0.0',$cloudIP }
+        if ($listener) { break }
+        Start-Sleep 1
+    }
+    if (!$listener) { throw 'sshd is not listening on the Tailscale IPv4 interface. Check OpenSSH/Operational in Event Viewer.' }
     $fp = & "$ssh\ssh-keygen.exe" -lf "$folder\ssh_host_ed25519_key.pub"
     if ($LASTEXITCODE) { throw 'Missing SSH host key.' }
     return ($fp -split '\s+')[1]
@@ -308,11 +425,14 @@ if (Test-Path $existing) {
 $work = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 New-Item $work -ItemType Directory | Out-Null
 try {
+    $stage = 'Tailscale'
     Write-Host '[1/3] Tailscale'
     $tailnet = Connect-Tailnet
     $cloudIP = $tailnet.IP
+    $stage = 'Cua Driver'
     Write-Host "[2/3] Cua Driver on $cloudIP"
     Install-Driver
+    $stage = 'SSH'
     Write-Host "[3/3] SSH from $ControllerIP only"
     $fingerprint = Set-CloudSSH
     Write-Host '[OK] Local checks passed. Verify SSH and MCP from the main computer.' -ForegroundColor Green
@@ -326,6 +446,9 @@ try {
         cua_driver = 'desktop_visible'
         remote_test = 'pending'
     } | ConvertTo-Json
+} catch {
+    Write-Host "[FAILED] $stage. Rerun the same command after resolving the reported issue. Completed components will be checked and reused." -ForegroundColor Red
+    throw
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
