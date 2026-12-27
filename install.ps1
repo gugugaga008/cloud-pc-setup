@@ -8,7 +8,41 @@ param(
     [ValidateSet('Auto','Windows','Preview')][string]$SSHSource = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
-$ProgressPreference = 'SilentlyContinue'
+$ProgressPreference = 'Continue'
+
+function Invoke-WithProgress($label, $command, [hashtable]$parameters) {
+    Write-Host "[START] $label"
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $worker = [powershell]::Create()
+    try {
+        $null = $worker.AddCommand($command).AddParameters($parameters).AddParameter('ErrorAction','Stop')
+        $operation = $worker.BeginInvoke()
+        $nextMessage = 10
+        while (!$operation.AsyncWaitHandle.WaitOne(1000)) {
+            $elapsed = [int][math]::Floor($timer.Elapsed.TotalSeconds)
+            $records = $worker.Streams.Progress.ReadAll()
+            if ($records.Count) { $latest = $records[-1] }
+            $percent = -1
+            $status = "Waiting for result, ${elapsed}s"
+            if ($latest -and $latest.RecordType -eq 'Processing') {
+                $percent = $latest.PercentComplete
+                if ($percent -ge 0) { $status = "$percent% - ${elapsed}s" }
+            }
+            Write-Progress -Id 73 -Activity $label -Status $status -PercentComplete $percent
+            if ($elapsed -ge $nextMessage) {
+                Write-Host "[WAIT] $label - $status"
+                $nextMessage += 10
+            }
+        }
+        try { $worker.EndInvoke($operation) }
+        catch { throw $_.Exception.GetBaseException() }
+        if ($worker.Streams.Error.Count) { throw $worker.Streams.Error[0] }
+        Write-Host "[DONE] $label ($([int]$timer.Elapsed.TotalSeconds)s)"
+    } finally {
+        Write-Progress -Id 73 -Activity $label -Completed
+        $worker.Dispose()
+    }
+}
 
 function Assert-Inputs {
     $ip = [ipaddress]::Parse($ControllerIP)
@@ -90,7 +124,9 @@ function Connect-Tailnet {
         }
         $sig = Get-AuthenticodeSignature $msi
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale Inc') { throw 'Unexpected Tailscale signature.' }
-        $proc = Start-Process msiexec.exe -ArgumentList ('/i "{0}" /qn /norestart' -f $msi) -Wait -PassThru
+        $proc = Invoke-WithProgress 'Tailscale MSI' Start-Process @{
+            FilePath='msiexec.exe'; ArgumentList=('/i "{0}" /qn /norestart' -f $msi); Wait=$true; PassThru=$true
+        }
         if ($proc.ExitCode -eq 3010) { throw 'MSI needs reboot. Reboot when ready and rerun.' }
         if ($proc.ExitCode) { throw "Tailscale MSI failed: $($proc.ExitCode)" }
     } else { Write-Host '[SKIP] Tailscale already installed.' }
@@ -285,7 +321,24 @@ function Set-SSHFirewall {
     Set-NetFirewallRule @desired | Out-Null
 }
 
+function Confirm-SSHPreview([switch]$AllowRetry) {
+    Write-Host 'Microsoft Win32-OpenSSH 10.4 Preview is not production-ready.' -ForegroundColor Yellow
+    $choices = 'Y = install Preview, N = stop'
+    if ($AllowRetry) { $choices += ', R = retry Windows Update' }
+    while ($true) {
+        $reply = Read-Host $choices
+        if ($null -eq $reply) { throw 'No input. Specify -SSHSource Windows or -SSHSource Preview.' }
+        switch ($reply.Trim()) {
+            { $_ -in 'y','yes' } { return 'Preview' }
+            { $_ -in 'n','no' } { throw 'Preview declined. Rerun with -SSHSource Windows to retry Windows Update.' }
+            'r' { if ($AllowRetry) { return 'Windows' } }
+        }
+        Write-Host 'Please enter a listed letter, then press Enter.'
+    }
+}
+
 function Select-SSHInstaller {
+    Write-Host '[SSH] Checking sshd and port 22...'
     if (Get-Service sshd -ErrorAction SilentlyContinue) {
         Write-Host '[SKIP] OpenSSH Server already installed.'
         return 'Existing'
@@ -293,21 +346,33 @@ function Select-SSHInstaller {
     if (Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue) {
         throw 'Port 22 already has a listener. Review the existing service before installing OpenSSH.'
     }
-    if ($SSHSource -eq 'Preview') { return 'Preview' }
     $feature = 'OpenSSH.Server~~~~0.0.1.0'
+    $marker = Join-Path $env:LOCALAPPDATA 'CloudPCSetup/ssh-download-failed'
+    $lastFailure = Get-Item -LiteralPath $marker -ErrorAction SilentlyContinue
+    $recent = $lastFailure -and $lastFailure.LastWriteTimeUtc -gt [datetime]::UtcNow.AddHours(-24)
+    if ($SSHSource -eq 'Preview' -or ($SSHSource -eq 'Auto' -and $recent)) {
+        $current = Invoke-WithProgress 'Checking OpenSSH component' Get-WindowsCapability @{Online=$true; Name=$feature}
+        if ($current.State -ne 'NotPresent') { throw "OpenSSH state: $($current.State). Check pending Windows servicing before retrying." }
+        if ($SSHSource -eq 'Preview') { return 'Preview' }
+        Write-Warning 'Windows Update could not download OpenSSH within the last 24 hours.'
+        if ((Confirm-SSHPreview -AllowRetry) -eq 'Preview') { return 'Preview' }
+    }
     try {
-        $cap = Add-WindowsCapability -Online -Name $feature -ErrorAction Stop
+        $cap = Invoke-WithProgress 'Installing OpenSSH via Windows Update' Add-WindowsCapability @{Online=$true; Name=$feature}
     } catch {
         $detail = $_.Exception.Message + ' ' + $_.Exception.HResult.ToString('X8')
         if ($SSHSource -eq 'Windows' -or $detail -notmatch '(?i)80240438|802440(1c|2c|22)|800f0954|800f081f|800f0906|80072(ee2|ee7|efd|efe)') { throw }
         if (Get-Service sshd -ErrorAction SilentlyContinue) { return 'Existing' }
-        $current = Get-WindowsCapability -Online -Name $feature -ErrorAction Stop
-        if ($current.State -ne 'NotPresent') { throw "OpenSSH state: $($current.State). Check pending Windows servicing before retrying." }
         Write-Warning "Windows optional feature download failed: $detail"
-        $answer = Read-Host 'Use Microsoft Win32-OpenSSH 10.4 Preview (not production-ready) instead? [y/N]'
-        if ($answer -notin 'y','yes') { throw 'Preview declined. Check Windows Update connectivity and run again.' }
-        return 'Preview'
+        $current = Invoke-WithProgress 'Checking OpenSSH component' Get-WindowsCapability @{Online=$true; Name=$feature}
+        if ($current.State -ne 'NotPresent') { throw "OpenSSH state: $($current.State). Check pending Windows servicing before retrying." }
+        try {
+            $null = [IO.Directory]::CreateDirectory((Split-Path $marker))
+            [IO.File]::WriteAllText($marker, 'Windows Update')
+        } catch { Write-Warning 'Could not save download failure for the next run.' }
+        return Confirm-SSHPreview
     }
+    Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
     if ($cap.RestartNeeded) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
     return 'Windows'
 }
@@ -330,7 +395,9 @@ function Install-SSHPreview {
     }
     Write-Host '[SSH] Installing Microsoft Win32-OpenSSH Preview (server only).'
     $options = '/i "{0}" ADDLOCAL=Server /qn /norestart' -f $msi
-    $proc = Start-Process msiexec.exe -ArgumentList $options -Wait -PassThru
+    $proc = Invoke-WithProgress 'OpenSSH MSI' Start-Process @{
+        FilePath='msiexec.exe'; ArgumentList=$options; Wait=$true; PassThru=$true
+    }
     if ($proc.ExitCode -eq 3010) { throw 'OpenSSH needs reboot. Reboot when ready and rerun.' }
     if ($proc.ExitCode) { throw "OpenSSH MSI failed: $($proc.ExitCode). Check Event Viewer > Application > MsiInstaller." }
 }
@@ -362,6 +429,7 @@ AllowUsers $user@$ControllerIP
 Subsystem sftp sftp-server.exe
 "@
     $installer = Select-SSHInstaller
+    Write-Host '[SSH] Checking configuration and authorized key...'
     if ($installer -eq 'Existing') { $null = Get-SSHDirectory }
     # The MSI starts sshd during installation. Restrict authentication first.
     if (!(Test-Path $folder)) { New-Item $folder -ItemType Directory | Out-Null }
@@ -386,6 +454,7 @@ Subsystem sftp sftp-server.exe
     if ($svc.Status -ne 'Running') { Start-Service sshd }
     else { Write-Host '[SKIP] SSH service running.' }
     if ((Get-Service sshd).Status -ne 'Running') { throw 'SSH server unavailable.' }
+    Write-Host '[SSH] Checking sshd listener on port 22...'
     for ($i=0; $i -lt 10; $i++) {
         $daemon = Get-CimInstance Win32_Service -Filter "Name='sshd'"
         $listener = Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction SilentlyContinue |

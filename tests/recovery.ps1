@@ -13,14 +13,24 @@ function Expect-Error([scriptblock]$action, $pattern) {
     throw "Expected failure: $pattern"
 }
 
+$trace = Invoke-WithProgress 'heartbeat test' Start-Sleep @{Milliseconds=10500} 6>&1
+if (!(($trace -join ' ') -match 'WAIT. heartbeat test')) { throw 'Missing heartbeat' }
+Expect-Error { Invoke-WithProgress 'error test' Write-Error @{Message='0x80240438'} } '80240438'
+function Invoke-WithProgress($label, $command, $parameters) { & $command @parameters }
 function Get-Service { if ($installed) { @{Status='Running'} } }
 function Get-NetTCPConnection { if ($occupied) { @{OwningProcess=321} } }
 function Get-WindowsCapability { @{ State=$featureState } }
 function Add-WindowsCapability {
+    $script:installs++
     if ($failure) { throw $failure }
     @{ RestartNeeded=$restart }
 }
-function Read-Host { $script:questions++; return $answer }
+function Read-Host {
+    $script:questions++
+    if ($questions -gt 4) { throw 'Unexpected prompt' }
+    if ($questions -eq 1) { return '' }
+    return $answer
+}
 function Start-Sleep { }
 function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction) {
     $script:attempts++
@@ -30,37 +40,43 @@ function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec
 function Start-Process { throw 'Unexpected MSI execution' }
 function Get-AuthenticodeSignature { @{Status='Invalid'} }
 
-$failure = '0x80240438'
-$featureState = 'NotPresent'
-$answer = 'y'
-$installed = $true
-if ((Select-SSHInstaller) -ne 'Existing') { throw 'Did not reuse SSH' }
-$installed = $false
-$occupied = $true
-Expect-Error { Select-SSHInstaller } 'Port 22'
-$occupied = $false
-if ((Select-SSHInstaller) -ne 'Preview') { throw 'Missing fallback' }
-$answer = 'n'
-Expect-Error { Select-SSHInstaller } 'declined'
-$featureState = 'InstallPending'
-Expect-Error { Select-SSHInstaller } 'pending'
-$SSHSource = 'Windows'
-Expect-Error { Select-SSHInstaller } '80240438'
-$SSHSource = 'Preview'
-if ((Select-SSHInstaller) -ne 'Preview') { throw 'Explicit source ignored' }
-$SSHSource = 'Auto'
-$failure = '0x80070005'
-Expect-Error { Select-SSHInstaller } '80070005'
-$failure = $null
-$restart = $true
-Expect-Error { Select-SSHInstaller } 'reboot'
-$restart = $false
-if ((Select-SSHInstaller) -ne 'Windows' -or $questions -ne 2) { throw 'Wrong capability handling' }
-
 $work = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid()))).FullName
 $originalLocal = $env:LOCALAPPDATA
 try {
     $env:LOCALAPPDATA = $work
+    $failure = '0x80240438'
+    $featureState = 'NotPresent'
+    $answer = 'y'
+    $installed = $true
+    if ((Select-SSHInstaller) -ne 'Existing') { throw 'Did not reuse SSH' }
+    $installed = $false
+    $occupied = $true
+    Expect-Error { Select-SSHInstaller } 'Port 22'
+    $occupied = $false
+    if ((Select-SSHInstaller) -ne 'Preview') { throw 'Missing fallback' }
+    $answer = 'n'
+    Expect-Error { Select-SSHInstaller } 'declined'
+    if ($installs -ne 1) { throw 'Repeated a failed Windows download' }
+    $featureState = 'InstallPending'
+    Expect-Error { Select-SSHInstaller } 'pending'
+    $SSHSource = 'Windows'
+    Expect-Error { Select-SSHInstaller } '80240438'
+    $SSHSource = 'Preview'
+    Expect-Error { Select-SSHInstaller } 'pending'
+    $featureState = 'NotPresent'
+    if ((Select-SSHInstaller) -ne 'Preview') { throw 'Explicit source ignored' }
+    $SSHSource = 'Auto'
+    $answer = 'r'
+    $failure = '0x80070005'
+    Expect-Error { Select-SSHInstaller } '80070005'
+    $SSHSource = 'Windows'
+    $failure = $null
+    $restart = $true
+    Expect-Error { Select-SSHInstaller } 'reboot'
+    $restart = $false
+    if ((Select-SSHInstaller) -ne 'Windows' -or $questions -ne 4) { throw 'Wrong capability handling' }
+    if (Test-Path (Join-Path $work 'CloudPCSetup/ssh-download-failed')) { throw 'Stale failure' }
+
     $dest = Join-Path $work 'asset'
     [IO.File]::WriteAllText($dest, 'fixture')
     $hash = (Get-FileHash $dest).Hash
