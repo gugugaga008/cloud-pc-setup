@@ -1,5 +1,9 @@
 # Run from a signed-in, elevated Windows PowerShell desktop.
-param([Parameter(Mandatory)][string]$ControllerIP, [Parameter(Mandatory)][string]$Key)
+param(
+    [Parameter(Mandatory)][string]$ControllerIP,
+    [Parameter(Mandatory)][string]$Key,
+    [string]$AssetSource
+)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -12,11 +16,26 @@ function Assert-Inputs {
     if ($Key -cnotmatch '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}\z') { throw 'Expected Ed25519 public key body.' }
 }
 
+function Copy-Asset($name, $hash) {
+    $dest = Join-Path $work $name
+    if ($AssetSource -match '^https://') {
+        Invoke-WebRequest ($AssetSource.TrimEnd('/') + '/' + $name) -UseBasicParsing -OutFile $dest
+    } else {
+        Copy-Item -LiteralPath (Join-Path $AssetSource $name) -Destination $dest
+    }
+    if ((Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
+}
+
 function Connect-Tailnet {
     $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
     if (!(Test-Path $ts)) {
-        $msi = Join-Path $work 'tailscale.msi'
-        Invoke-WebRequest 'https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi' -UseBasicParsing -OutFile $msi
+        $name = 'tailscale-setup-1.106.6-amd64.msi'
+        $msi = Join-Path $work $name
+        if ($AssetSource) {
+            Copy-Asset $name '9b7bef47bc3b6eb717118fc591413321eb0737c59b801c5347ec71dd25cab38b'
+        } else {
+            Invoke-WebRequest "https://pkgs.tailscale.com/stable/$name" -UseBasicParsing -OutFile $msi
+        }
         $sig = Get-AuthenticodeSignature $msi
         if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'Tailscale Inc') { throw 'Unexpected Tailscale signature.' }
         $proc = Start-Process msiexec.exe -ArgumentList ('/i "{0}" /qn /norestart' -f $msi) -Wait -PassThru
@@ -53,6 +72,7 @@ function Connect-Tailnet {
 }
 
 function Get-InstallerFile($name, $hash) {
+    if ($AssetSource) { Copy-Asset $name $hash; return }
     $url = "https://api.github.com/repos/trycua/cua/contents/libs/cua-driver/scripts/$($name)?ref=cua-driver-rs-v0.86.0"
     $release = Invoke-RestMethod $url -UseBasicParsing
     $path = Join-Path $work $name
@@ -60,11 +80,25 @@ function Get-InstallerFile($name, $hash) {
     if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Checksum mismatch: $name" }
 }
 
+function Use-LocalRelease {
+    Copy-Asset 'cua-driver-rs-0.86.0-windows-x86_64-cli.zip' '876dbfddc046537d24d56af357d7ea08469d2744a547b7601e955c1c8593f71f'
+    Copy-Asset 'cua-driver-rs-0.86.0-windows-x86_64-cli.zip.sigstore.json' '56eb35b2cbc98ff4f294312ddd26ef63e901ce797fd5bd384c0ba1bd3525c839'
+    Copy-Asset 'SHA256SUMS' 'e6ef4c0ad315140b92954924b2f72a11e793383f3e3fc442ff988af3c39be129'
+    # Adapt only the pinned installer's transport. Keep its own checksum and signature checks.
+    $path = Join-Path $work 'install.ps1'
+    $source = [IO.File]::ReadAllText($path)
+    $source = $source.Replace('Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing', 'Copy-Item -LiteralPath (Join-Path $PSScriptRoot $zipName) -Destination $zipPath')
+    $source = $source.Replace('Invoke-WebRequest -Uri $url -OutFile $destPath -UseBasicParsing', 'Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $destPath')
+    $source = $source.Replace('if (-not $SkipHints) { try {', '$SkipHints = $true; if (-not $SkipHints) { try {')
+    [IO.File]::WriteAllText($path, $source, [Text.Encoding]::UTF8)
+}
+
 function Install-Driver {
     $exe = "$env:LOCALAPPDATA\Programs\Cua\cua-driver\bin\cua-driver.exe"
     if (!(Test-Path $exe)) {
         Get-InstallerFile 'install.ps1' '6106cad28c60411b47514cdb9524824f2b2b39d3e369135ca5c6997655c99151'
         Get-InstallerFile '_install-common.psm1' '99f34a84ceab04d4b488b1db4d71536c7a7ac7e645ac2ec295b4fd85244085b6'
+        if ($AssetSource) { Use-LocalRelease }
         $path = Join-Path $work 'install.ps1'
         & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $path -Release 0.86.0 -NoConnect -NoTest -NoAutoStart
         if ($LASTEXITCODE -or !(Test-Path $exe)) { throw 'Cua installation failed.' }

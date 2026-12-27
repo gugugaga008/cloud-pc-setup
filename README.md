@@ -1,6 +1,6 @@
 # Cloud PC Setup
 
-在新 Windows 云桌面中安装 Tailscale、Cua Driver 与 Windows OpenSSH Server，让主力机通过私网调用已登录桌面的 Cua Driver。支持 Windows 10/11 x64 和具备图形桌面的 Windows Server。需要可以访问 Windows 可选功能、GitHub 和 Tailscale 的网络。
+在新 Windows 云桌面中安装 Tailscale、Cua Driver 与 Windows OpenSSH Server，让主力机通过私网调用已登录桌面的 Cua Driver。支持 Windows 10/11 x64 和具备图形桌面的 Windows Server。默认从官方站点和 GitHub 下载，也能从本地目录或 HTTPS 镜像安装。
 
 ## 部署
 
@@ -13,6 +13,22 @@
 ```
 
 首次连接时，把黄色登录链接复制到主力机浏览器，加入同一个 tailnet。终端等待 15 分钟，登录成功后自动继续。已连接时跳过登录。主力机应在云电脑的 Tailscale 对等设备中可见。若需要设备审批，请在控制台完成。终端会输出当前云电脑的信息和 SSH 主机指纹。
+
+## 云电脑无法下载 GitHub 文件时
+
+将本仓库的 `install.ps1` 和单独的 assets 文件夹放在一起，在这个目录用管理员 PowerShell 执行。也可以把最后一个参数换成包含下列文件的 HTTPS 目录地址。
+
+```powershell
+& ([scriptblock]::Create((Get-Content .\install.ps1 -Raw))) '<主力机 Tailscale IPv4>' '<主力机 Ed25519 公钥第二列>' -AssetSource .\assets
+```
+
+assets 目录需要以下原始文件，保持原名和文件字节。脚本逐一核对哈希，使用临时副本将 Cua 下载步骤改为读取本地文件，并保留安装器的签名检查。
+
+- [Tailscale 1.106.6 x64 MSI](https://pkgs.tailscale.com/stable/tailscale-setup-1.106.6-amd64.msi)
+- Cua 官方安装器 [install.ps1](https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/libs/cua-driver/scripts/install.ps1) 和 [_install-common.psm1](https://raw.githubusercontent.com/trycua/cua/cua-driver-rs-v0.86.0/libs/cua-driver/scripts/_install-common.psm1)
+- [Cua 0.86.0 发行文件](https://github.com/trycua/cua/releases/tag/cua-driver-rs-v0.86.0) 中的 `cua-driver-rs-0.86.0-windows-x86_64-cli.zip`、同名的 `.zip.sigstore.json` 与 `SHA256SUMS`
+
+本地安装仍需要云电脑连通 Tailscale 控制服务。缺少 OpenSSH Server 时，Windows 还需要能获取可选功能。个人连接参数保存在部署方手里，公开镜像只同步通用文件。
 
 ## 行为与恢复
 
